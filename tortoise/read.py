@@ -65,7 +65,9 @@ if __name__ == '__main__':
         all_parts = []
         for j, text in enumerate(texts):
             if regenerate is not None and j not in regenerate:
-                all_parts.append(load_audio(os.path.join(voice_outpath, f'{j}.wav'), 24000))
+                # Multi-candidate runs assemble clips from per-line folders below.
+                if args.candidates == 1:
+                    all_parts.append(load_audio(os.path.join(voice_outpath, f'{j}.wav'), 24000))
                 continue
             gen = tts.tts_with_preset(text, voice_samples=voice_samples, conditioning_latents=conditioning_latents,
                                       preset=args.preset, k=args.candidates, use_deterministic_seed=seed)
