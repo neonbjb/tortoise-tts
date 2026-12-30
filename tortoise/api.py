@@ -145,20 +145,21 @@ def classify_audio_clip(clip):
     return results[0][0]
 
 
-def pick_best_batch_size_for_gpu():
+def pick_best_batch_size_for_gpu(kv_cache=False, half=False):
     """
     Tries to pick a batch size that will fit in your GPU. These sizes aren't guaranteed to work, but they should give
-    you a good shot.
+    you a good shot. With both kv_cache and half on, each sample needs far less memory, so more of them fit.
     """
     if torch.cuda.is_available():
         _, available = torch.cuda.mem_get_info()
         availableGb = available / (1024 ** 3)
+        many = kv_cache and half
         if availableGb > 14:
-            return 16
+            return 32 if many else 16
         elif availableGb > 10:
-            return 8
+            return 24 if many else 8
         elif availableGb > 7:
-            return 4
+            return 12 if many else 4
     if torch.backends.mps.is_available():
         import psutil
         available = psutil.virtual_memory().total
@@ -192,7 +193,9 @@ class TextToSpeech:
         :param device: Device to use when running the model. If omitted, the device will be automatically chosen.
         """
         self.models_dir = models_dir
-        self.autoregressive_batch_size = pick_best_batch_size_for_gpu() if autoregressive_batch_size is None else autoregressive_batch_size
+        self.autoregressive_batch_size = pick_best_batch_size_for_gpu(kv_cache, half) if autoregressive_batch_size is None else autoregressive_batch_size
+        # Scoring the samples doesn't use the kv cache, so it can't take the larger batches.
+        self.clvp_batch_size = pick_best_batch_size_for_gpu() if autoregressive_batch_size is None else autoregressive_batch_size
         self.enable_redaction = enable_redaction
         if device is None:
             self.device = torch.device('cuda' if torch.cuda.is_available() else'cpu')
@@ -404,7 +407,9 @@ class TextToSpeech:
 
         with torch.no_grad():
             samples = []
-            num_batches = num_autoregressive_samples // self.autoregressive_batch_size
+            # The last batch is smaller when the number of samples isn't a multiple of the batch size.
+            batch_sizes = [min(self.autoregressive_batch_size, num_autoregressive_samples - done)
+                           for done in range(0, num_autoregressive_samples, self.autoregressive_batch_size)]
             stop_mel_token = self.autoregressive.stop_mel_token
             calm_token = 83  # This is the token for coding silence, which is fixed in place with "fix_autoregressive_output"
             if verbose:
@@ -412,12 +417,12 @@ class TextToSpeech:
             if not torch.backends.mps.is_available():
                 with self.temporary_cuda(self.autoregressive
                 ) as autoregressive, torch.autocast(device_type="cuda", dtype=torch.float16, enabled=self.half):
-                    for b in tqdm(range(num_batches), disable=not verbose):
+                    for batch_size in tqdm(batch_sizes, disable=not verbose):
                         codes = autoregressive.inference_speech(auto_conditioning, text_tokens,
                                                                     do_sample=True,
                                                                     top_p=top_p,
                                                                     temperature=temperature,
-                                                                    num_return_sequences=self.autoregressive_batch_size,
+                                                                    num_return_sequences=batch_size,
                                                                     length_penalty=length_penalty,
                                                                     repetition_penalty=repetition_penalty,
                                                                     max_generate_length=max_mel_tokens,
@@ -427,12 +432,12 @@ class TextToSpeech:
                         samples.append(codes)
             else:
                 with self.temporary_cuda(self.autoregressive) as autoregressive:
-                    for b in tqdm(range(num_batches), disable=not verbose):
+                    for batch_size in tqdm(batch_sizes, disable=not verbose):
                         codes = autoregressive.inference_speech(auto_conditioning, text_tokens,
                                                                     do_sample=True,
                                                                     top_p=top_p,
                                                                     temperature=temperature,
-                                                                    num_return_sequences=self.autoregressive_batch_size,
+                                                                    num_return_sequences=batch_size,
                                                                     length_penalty=length_penalty,
                                                                     repetition_penalty=repetition_penalty,
                                                                     max_generate_length=max_mel_tokens,
@@ -440,6 +445,7 @@ class TextToSpeech:
                         padding_needed = max_mel_tokens - codes.shape[1]
                         codes = F.pad(codes, (0, padding_needed), value=stop_mel_token)
                         samples.append(codes)
+            samples = torch.cat(samples, dim=0).split(self.clvp_batch_size)
 
             clip_results = []
             
